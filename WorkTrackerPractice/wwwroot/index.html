@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>工单登记</title>
+<h1>工单登记</h1>
+<form>
+    <label>标题 <input name="title" required maxlength="120"></label>
+    <button>登记</button>
+</form>
+<p role="status"></p>
+<ul></ul>
+<script type="module">
+const form = document.querySelector("form");
+const status = document.querySelector('[role="status"]');
+async function refresh() {
+      const response = await fetch("/api/work-items");
+      if (!response.ok) throw Error("列表加载失败");
+      const rows = await response.json();
+      document.querySelector("ul").replaceChildren(...rows.map(row => {
+        const li = document.createElement("li");
+        li.textContent = "#" + row.id + " " + row.title + " · " + row.status;
+        return li;
+      }));
+}
+form.onsubmit = async event => {
+      event.preventDefault();
+      form.querySelector("button").disabled = true;
+      try {
+        const response = await fetch("/api/work-items", {
+          method: "POST", headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({title: form.elements.title.value})
+        });
+        if (!response.ok) throw Error("登记失败，HTTP " + response.status);
+        const item = await response.json();
+        status.textContent = "已登记 #" + item.id;
+        form.reset();
+        await refresh();
+      } catch (error) { status.textContent = error.message; }
+      finally { form.querySelector("button").disabled = false; }
+};
+refresh().catch(error => status.textContent = error.message);
+</script>
+</html>
