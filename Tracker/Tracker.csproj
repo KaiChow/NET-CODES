@@ -1,0 +1,66 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- ====================================================================
+       Tracker.csproj：MSBuild 项目文件，描述「怎么编译」而不是「业务逻辑」
+       （以下内容只作说明，未改动任何配置值）
+       SDK="Microsoft.NET.Sdk.Web" 是 Web 项目专用的 SDK：
+       在通用 .NET SDK 之上追加 ASP.NET Core 的框架引用（Microsoft.AspNetCore.App）、
+       Razor/静态文件/发布相关的构建目标，以及 Web 服务器启动所需的隐式引用。
+       所以代码里 using Microsoft.AspNetCore.Mvc 不需要额外装 NuGet 包。
+
+       版本管理原则：目标框架、EF Core provider、Design 包、dotnet-ef 工具
+       必须一起评估升级，单独升某一个容易出现「编译通过但迁移命令报错」。
+       ==================================================================== -->
+
+  <PropertyGroup>
+    <!-- TFM（Target Framework Moniker）：编译目标为 .NET 10。
+         本机 SDK 可以是更高版本（向后兼容编译低版本目标），但运行时需有 .NET 10 运行时。 -->
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- 开启可空引用类型（NRT）：string 与 string? 在编译期被区分，
+         把"可能为 null"从运行时崩溃提前成编译警告。
+         实体/DTO 里大量 string? 与 required 的写法都依赖这个开关。 -->
+    <Nullable>enable</Nullable>
+    <!-- 隐式 using：由 SDK 按项目类型自动生成常用命名空间的 global using，
+         因此代码里看不到 using System; / using System.Threading.Tasks; 等。
+         注意它只覆盖框架常用命名空间，EF Core、Mvc 等仍需显式 using。 -->
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- .NET 内置 OpenAPI 文档生成：对应 Program.cs 的 AddOpenApi / MapOpenApi，
+         产出 /openapi/v1.json。版本与框架保持一致（10.0.15）。 -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
+
+    <!-- EF Core 设计时支持：生成迁移、读取模型快照时由工具链使用，
+         应用运行时不需要它。
+         PrivateAssets=all 表示这个依赖不向引用本项目的其它项目传递；
+         IncludeAssets 精确限定只引入设计时需要的资产，避免把运行时 DLL 打进发布包。 -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.15">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+
+    <!-- SQL Server 提供程序：EF Core 的「方言 + 驱动」。
+         决定 LINQ 如何翻译成 T-SQL、迁移脚本如何生成、以及连接由 microsoft.data.sqlclient 建立。 -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.15" />
+
+    <!-- 设计时工具包：让 Visual Studio 的包管理器控制台能用
+         Add-Migration / Update-Database 等 PowerShell 命令。
+         命令行的 dotnet ef 则依赖 .config/dotnet-tools.json（本项目目前缺失，
+         所以 dotnet ef 可能不可用——这是已知项，不是编译错误）。
+         与 Design 包一样设为 PrivateAssets，不污染发布产物。 -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Tools" Version="10.0.15">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+
+    <!-- Swashbuckle.AspNetCore：Swagger 相关组件包。
+         当前实际只使用它的 SwaggerUI 中间件（UseSwaggerUI）做可视化界面，
+         文档 JSON 由 .NET 内置 AddOpenApi 生成，属于「混搭」用法。 -->
+    <PackageReference Include="Swashbuckle.AspNetCore" Version="10.3.1" />
+    <!-- SwaggerUI 单独引用且版本为 11.0.0，与上面的 10.3.1 不一致。
+         目前能正常工作，但属于版本漂移，升级时建议对齐到同一主版本。 -->
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.0" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,44 @@
+# 最小可用的 CI 样例：把 docs/09-enterprise-workflow.md 第 3.3 节的四层中的前三层落地。
+# 说明：
+# 1) 所有命令都显式指定 Tracker.csproj —— 目录里存在多个 .slnx/.csproj，
+#    无参数 build 会报 MSB1011（见 docs/README.md 已知工程项）。
+# 2) 这里不连接真实数据库，所以只做 restore / build / format 校验。
+#    集成测试那层需要额外的 SQL Server 服务容器与 secret 形式的连接串，
+#    密钥放在仓库的 Actions Secrets 里，用环境变量 ConnectionStrings__Tracker 注入
+#    （配置源优先级见 docs/02-concepts.md）。
+# 3) -warnaserror 让"0 警告"成为硬性门槛，与本地 README 的验证约定一致。
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        run: dotnet restore Tracker.csproj
+
+      - name: Build (warnings as errors)
+        run: dotnet build Tracker.csproj --no-restore --configuration Release -warnaserror
+
+      - name: Format verification
+        run: dotnet format Tracker.csproj --no-restore --verify-no-changes --verbosity minimal
+
+      # - name: Integration tests
+      #   run: dotnet test Tracker.Tests.csproj --configuration Release
+      #   env:
+      #     ConnectionStrings__Tracker: ${{ secrets.TEST_CONNECTION_STRING }}
