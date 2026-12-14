@@ -1,0 +1,33 @@
+{
+  "package": "AI-driven .NET Full-Stack Training",
+  "version": "1.0",
+  "file_count": 26,
+  "files": [
+    "01-学习路线/60天学习计划.md",
+    "02-课程教材/C01-CSharp基础.md",
+    "02-课程教材/C02-SQLServer基础.md",
+    "02-课程教材/C03-ASP.NETCore-WebAPI.md",
+    "02-课程教材/C04-EFCore.md",
+    "02-课程教材/C05-企业业务开发.md",
+    "02-课程教材/C06-货代业务建模.md",
+    "02-课程教材/C07-企业级能力.md",
+    "02-课程教材/C08-测试与交付.md",
+    "02-课程教材/课程总览.md",
+    "03-项目需求/FreightERP-Lite-PRD.md",
+    "03-项目需求/WorkTracker-Pro-PRD.md",
+    "04-每日任务/每日任务清单.md",
+    "05-学习记录/每周复盘模板.md",
+    "05-学习记录/每日学习记录模板.md",
+    "06-Codex规范/00-项目盘点提示词.md",
+    "06-Codex规范/01-每日课程执行提示词.md",
+    "06-Codex规范/02-功能需求实施提示词.md",
+    "06-Codex规范/03-代码审查提示词.md",
+    "06-Codex规范/04-数据库变更安全提示词.md",
+    "06-Codex规范/AGENTS.md",
+    "07-验收标准/毕业考核.md",
+    "07-验收标准/阶段验收清单.md",
+    "08-参考资料/官方文档.md",
+    "README.md",
+    "文件清单.json"
+  ]
+}
