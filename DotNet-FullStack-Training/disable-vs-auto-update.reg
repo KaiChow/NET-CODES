@@ -1,0 +1,10 @@
+Windows Registry Editor Version 5.00
+
+; Disable Visual Studio background update downloads and opt out of admin updates.
+; Works on all SKUs including Community.
+; Import: double-click this file, or run: reg import disable-vs-auto-update.reg
+; Rollback: reg delete "HKLM\SOFTWARE\Policies\Microsoft\VisualStudio\Setup" /v BackgroundDownloadDisabled /f
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\VisualStudio\Setup]
+"BackgroundDownloadDisabled"=dword:00000001
+"AdministratorUpdatesOptOut"=dword:00000001
