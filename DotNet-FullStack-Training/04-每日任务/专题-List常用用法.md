@@ -339,3 +339,169 @@ var snapshot = query.ToList();                      // 落地，后续都用 sna
 // var b = db.Tasks.Where(x => x.Id > 0).ToList();     // 正确：库里过滤
 // var c = db.Tasks.ToList().Where(x => x.Id > 0);     // 错误：全表加载
 ```
+
+## 17. 底层结构：动态数组、Capacity 与扩容代价
+
+`List<T>` 内部就是一个 **`T[] _items` 数组 + `_size`（实际元素个数） + `_version`（结构版本号）**，不是链表。索引器 `list[i]` 直接算数组偏移，O(1)；`Count` 是 `_size`，O(1)；`Capacity` 是 `_items.Length`，永远 `>= Count`。
+
+`Add` 在 `_size < Capacity` 时只是写数组 + `_size++`；容量用尽时**新建一个约两倍容量的数组，把旧数组整体 `Array.Copy` 过去**，再替换 `_items`。单次扩容是 O(n)，但因为容量按倍数增长，n 次 `Add` 的**摊还复杂度仍是 O(1)**（几何级数求和）。代价是扩容瞬间的内存峰值：旧数组 + 新数组同时存在，且旧数组变成待回收垃圾；大批量灌数据时反复扩容会产生一串越来越大的临时数组，给 GC 明显压力。
+
+所以已知规模时**构造函数传容量**或 `EnsureCapacity(n)` 一次性预分配，是最 cheap 的优化；数据量稳定后 `TrimExcess()` 把容量收缩到接近 `Count`（内部也是一次新数组复制，别在热路径反复调）。
+
+```csharp
+var tasks = new List<TaskItem>();          // Capacity = 0，首次 Add 扩到 4
+Console.WriteLine(tasks.Capacity);
+
+tasks.EnsureCapacity(1000);                // 一次预分配，避免后续多次扩容
+Console.WriteLine(tasks.Capacity);          // >= 1000
+
+for (int i = 0; i < 1000; i++)
+    tasks.Add(new TaskItem { Id = i });    // 全程无扩容，摊还 O(1)
+Console.WriteLine($"{tasks.Count}/{tasks.Capacity}");
+
+tasks.RemoveRange(0, 990);
+tasks.TrimExcess();                        // 回收多余容量（内部一次数组复制）
+Console.WriteLine(tasks.Capacity);          // 接近 10
+```
+
+## 18. 各操作的复杂度与「为什么 List 不适合按 Id 高频查」
+
+理解数组结构后，所有 API 的代价可以直接推出来：
+
+| 操作 | 复杂度 | 原因 |
+|---|---|---|
+| 索引器 / `Count` | O(1) | 数组偏移 / 直接读 `_size` |
+| `Add` | 摊还 O(1) | 容量不足时才复制数组 |
+| `Insert(0, x)` / `RemoveAt(0)` | O(n) | 后面所有元素整体平移一位 |
+| `Contains` / `Find` / `Exists` / `IndexOf` | O(n) | 线性扫描，逐个调 `Equals` / 谓词 |
+| `Sort` | O(n log n) | 内省排序，见第 20 节 |
+| `ToList()` / `ToArray()` / `GetRange` | O(n) | 复制一段到新数组 |
+
+`Remove` 是「先 `IndexOf` 找到位置再 `RemoveAt`」，等于 **O(n) 查找 + O(n) 搬移**。所以「按 Id 找一条再删」在列表上是两次线性操作，数据量上千就该换 `Dictionary<int, T>`（平均 O(1)）——这不是风格偏好，是数组物理结构决定的。批量按条件删用 `RemoveAll`（内部一次扫描 + 一次紧凑搬移，O(n)），比在循环里反复 `Remove` 的 O(n²) 好得多；自己写循环删时**倒序遍历索引**，避免删除后索引错位。
+
+```csharp
+var tasks = new List<TaskItem>
+{
+    new TaskItem { Id = 1 }, new TaskItem { Id = 2 }, new TaskItem { Id = 3 },
+};
+
+// 批量删：一次扫描 + 一次搬移
+int removed = tasks.RemoveAll(x => x.Id < 3);
+Console.WriteLine($"{removed}/{tasks.Count}");
+
+// 手写循环删：倒序，避免索引错位
+for (int i = tasks.Count - 1; i >= 0; i--)
+    if (tasks[i].Id == 3) tasks.RemoveAt(i);
+
+// 按 Id 高频查：建索引而不是反复 Find（依赖字典专题）
+var byId = tasks.ToDictionary(x => x.Id);
+Console.WriteLine(byId.TryGetValue(2, out TaskItem? hit) ? hit.Title : "无");
+```
+
+## 19. `foreach` 与枚举器版本校验 `_version`（原理）
+
+`List<T>` 维护 `_version`，每次 `Add` / `Insert` / `Remove` / `Clear` / `Sort` / 索引器赋值都会 `++`。枚举器创建时记下当时的 `_version`，`MoveNext()` 每次先比较：不一致就抛 `InvalidOperationException: Collection was modified`。这解释了第 12 节「foreach 中不要改集合」的**根因**——不是 foreach 有什么魔法限制，而是枚举器主动做了版本检查，防止在数组已平移/扩容后继续按旧下标取值，读出错误或越界数据。
+
+`List<T>.Enumerator` 是 **struct**（值类型），直接 `foreach` 一个 `List<T>` 变量时编译器生成的是结构体枚举器的 `MoveNext`/`Current` 调用，**无装箱、无分配**；但若把列表声明成 `IEnumerable<T>` / `IList<T>`，编译器取的是接口枚举器（引用类型），会产生一次装箱/接口分派。另外 `foreach` 只是语法糖，编译后大致是 `try { while (e.MoveNext()) { var item = e.Current; ... } } finally { e.Dispose(); }`；用 `for (int i = 0; i < Count; i++)` 按索引读不走枚举器，因此**不会**触发版本校验（但也意味着你在循环里改集合时不会得到保护，需要自己控制索引）。
+
+```csharp
+var tasks = new List<TaskItem> { new TaskItem { Id = 1 }, new TaskItem { Id = 2 } };
+
+// 结构体枚举器：无装箱
+foreach (var t in tasks) Console.WriteLine(t.Id);
+
+// 反例：MoveNext 时发现 _version 变了 → InvalidOperationException
+// foreach (var t in tasks) { if (t.Id == 1) tasks.Add(new TaskItem { Id = 3 }); }
+
+// 按索引遍历不走枚举器，可以在循环内改（但要自己控制索引）
+for (int i = tasks.Count - 1; i >= 0; i--)
+    if (tasks[i].Id == 1) tasks.RemoveAt(i);
+
+// 需要「边遍历边删」且保持 foreach 可读性：先落地一份副本
+foreach (var t in tasks.ToList())
+    if (t.Id == 2) tasks.Remove(t);
+```
+
+## 20. 排序原理：不稳定排序与 tie-breaker
+
+`List<T>.Sort` 用的是**内省排序（introsort）**：快排为主，递归过深转堆排保证 O(n log n) 最坏情况，小区间用插入排序。**它是不稳定排序**——相等元素的相对顺序可能被打乱，所以「先按 A 排、再按 B 排」这种分步排序得不到正确结果，必须在一次比较里把两个键都写进去。LINQ 的 `OrderBy` / `ThenBy` 则是**稳定排序**（内部保存原始索引作最终 tie-breaker），这也是第 9 节分页用 `OrderBy(...).ThenBy(...)` 的物理原因：稳定排序 + 唯一键才能保证翻页不重复不漏行。
+
+默认比较器 `Comparer<T>.Default` 会优先用 `IComparable<T>`，否则抛异常；自定义规则传 `Comparison<T>` 或 `IComparer<T>`。字符串比较受 `CultureInfo` 影响（`StringComparison.Ordinal` 与当前文化排序结果不同），接口排序白名单要固定规则，别让前端字符串直接决定比较器（第 9 节已讲白名单）。金额/工时排序用 `decimal` 原生比较，不要用 `float` 中间值。
+
+```csharp
+var tasks = new List<TaskItem>
+{
+    new TaskItem { Id = 1, EstimateHours = 3m },
+    new TaskItem { Id = 2, EstimateHours = 3m },
+    new TaskItem { Id = 3, EstimateHours = 10m },
+};
+
+// Sort 不稳定：比较器里必须自己补 tie-breaker
+tasks.Sort((a, b) =>
+{
+    int byHours = a.EstimateHours.CompareTo(b.EstimateHours);
+    return byHours != 0 ? byHours : a.Id.CompareTo(b.Id);
+});
+
+// LINQ OrderBy 稳定，ThenBy 明确次级键
+var stable = tasks.OrderBy(x => x.EstimateHours).ThenBy(x => x.Id).ToList();
+
+// 固定字符串规则，避免文化差异
+var titles = tasks.OrderBy(x => x.Title, StringComparer.Ordinal).ToList();
+Console.WriteLine($"{stable.Count}/{titles.Count}");
+```
+
+## 21. 大列表与内存：引用、GC 与 LOH
+
+`List<TaskItem>` 的数组里存的是**引用**（64 位下 8 字节一个槽），`TaskItem` 对象本身散落在堆上，所以「列表很大」时内存由两部分组成：连续的大数组 + 大量独立对象（后者产生 GC 遍历成本，且不连续、缓存不友好）。值类型 `T` 才会真正把值内联存在数组里（但结构体较大时复制成本上升）。数组是**连续内存**，超过约 85KB 会分配到**大对象堆（LOH）**，LOH 默认不压缩、只有 Gen2 全量 GC 才回收，频繁创建/丢弃大列表容易造成内存碎片与停顿。
+
+实用对策：已知规模就预分配容量（减少临时大数组）；复用列表而不是每次新建；`Clear()` 对引用类型会把槽内引用置 null，让对象可被回收（但**容量不缩**，想回收数组本身要 `TrimExcess()` 或丢弃整个列表）；超大批量处理用 `Chunk` 分批（第 16 节）把峰值压小，而不是一次灌进一个巨列表。这些不是微优化，是数据量上来后唯一能救场的手段。
+
+```csharp
+// 已知规模：预分配 + 复用，避免 LOH 上反复出现临时大数组
+var buffer = new List<TaskItem>(capacity: 10_000);
+for (int i = 0; i < 10_000; i++) buffer.Add(new TaskItem { Id = i });
+
+buffer.Clear();                  // 槽内引用置 null，Count=0，Capacity 仍是 10000
+Console.WriteLine($"{buffer.Count}/{buffer.Capacity}");
+
+// 分批：峰值只有 batch 大小（依赖第 16 节 Chunk）
+var rows = new List<TaskItem>(capacity: 10_000);
+foreach (TaskItem[] batch in rows.Chunk(500))
+    Console.WriteLine($"本批 {batch.Length} 条");
+
+buffer.TrimExcess();             // 数据稳定后再收缩容量
+```
+
+## 22. 综合：从原理反推写法
+
+把容量预分配、倒序批量删、稳定排序 + tie-breaker、只读返回契约、空集合兜底、按 Id 建索引合在一次业务操作里，每一处写法都对应上面某条原理：预分配避开扩容复制；倒序删避开索引错位与 O(n²) 搬移；`ThenBy` 避开不稳定排序导致的分页错乱；`IReadOnlyList<T>` 不交出可变内部数组；空集合直接返回，调用方不用判 null。
+
+```csharp
+static IReadOnlyList<TaskItem> BuildReport(IReadOnlyList<TaskItem> source, int maxHours)
+{
+    var result = new List<TaskItem>(capacity: source.Count);   // 预分配，无扩容
+    foreach (var item in source)
+        if (item.EstimateHours <= maxHours) result.Add(item);
+
+    // 倒序批量删，一次紧凑搬移
+    for (int i = result.Count - 1; i >= 0; i--)
+        if (result[i].EstimateHours < 0m) result.RemoveAt(i);
+
+    // 不稳定 Sort 的替代：稳定排序 + 唯一 tie-breaker
+    var ordered = result.OrderBy(x => x.EstimateHours).ThenBy(x => x.Id).ToList();
+    return ordered.Count == 0 ? Array.Empty<TaskItem>() : ordered;   // 空集合不返回 null
+}
+
+var source = new List<TaskItem>
+{
+    new TaskItem { Id = 1, EstimateHours = 3m },
+    new TaskItem { Id = 2, EstimateHours = 3m },
+    new TaskItem { Id = 3, EstimateHours = -1m },
+};
+
+IReadOnlyList<TaskItem> report = BuildReport(source, 10m);
+var index = report.ToDictionary(x => x.Id);          // 后续按 Id 查走 O(1)
+foreach (var item in report) Console.WriteLine($"{item.Id}:{item.EstimateHours}");
+Console.WriteLine(index.TryGetValue(2, out TaskItem? hit) ? hit.Title : "无");
+```

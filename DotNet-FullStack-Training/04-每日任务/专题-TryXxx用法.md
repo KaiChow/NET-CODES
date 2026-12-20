@@ -152,3 +152,251 @@ static bool TryDivide(int a, int b, out int result)
 
 Console.WriteLine(TryDivide(6, 2, out int r) ? r : 0);
 ```
+
+## 9. `out` 的底层原理与确定性赋值
+
+`out` 不是「返回第二个值」的语法糖：它在 IL 里是**按引用传递的参数**（`&` 修饰的参数类型），调用方把局部变量的地址传进去，方法内每次写 `out 参数` 都是直接写调用方的栈槽。所以不需要初始化——变量在方法调用前可以是未赋值的状态，但编译器执行**确定性赋值分析（definite assignment）**：方法所有可能的返回路径都必须先给 `out` 赋值，否则编译报错；方法返回后，只有成功路径上编译器才认为该变量已赋值（在 `if` 的 `true` 分支里可直接用）。
+
+`ref` 与 `out` 的区别只在于契约：`ref` 要求调用方先初始化、方法可读可写；`out` 由方法负责写、调用方不必初始化。内联声明 `out int x` 会把变量作用域扩展到**包含它的语句块**（不只是 if 内部），所以 else 分支里也能读到 `x`——但那时它是 `default`，别当有效值。C# 还允许 `out var` 让编译器推断类型，以及 `out _` 丢弃（Discard 不分配存储）。
+
+```csharp
+// 确定性赋值：所有路径都赋值，编译通过；少一条就编译失败
+static bool TryGetFirst(IReadOnlyList<int> source, out int value)
+{
+    if (source.Count == 0) { value = 0; return false; }   // 失败路径也要赋值
+    value = source[0];
+    return true;
+}
+
+if (TryGetFirst(new List<int> { 7 }, out var first))
+    Console.WriteLine(first * 2);        // true 分支：编译器确认已赋值
+else
+    Console.WriteLine($"空列表，默认值 {first}");  // 作用域在外层，但值是 default
+
+int seeded = 5;
+static void Bump(ref int x) => x++;
+Bump(ref seeded);                        // ref：先初始化，方法读得到旧值 5
+Console.WriteLine(seeded);               // 6
+```
+
+## 10. 异常的真实成本：为什么可预期失败不该用 `Parse` + `try/catch`
+
+抛异常要分配异常对象、填充堆栈轨迹、进入 CLR 的异常处理（SEH）流程做**栈展开**、逐层找 catch、最后恢复执行；这是为「少见且需要中断流程」设计的**冷路径**，比一次普通方法调用贵几个数量级。`Parse` + `try/catch (FormatException)` 在输入合法时确实不抛（成本接近零），但一旦导入文件里有 30% 脏数据，异常开销就会主导整个批处理，而且 catch 块容易误吞别的异常类型（如 `OverflowException` 之外的 `ArgumentNullException`），把 bug 伪装成「格式错误」。
+
+Try 模式把失败变成**普通的布尔分支**：没有异常对象、没有栈展开、控制流线性可读，编译器还能优化成卫语句。经验规则：失败率超过百分之几、且失败属于可预期的输入/状态问题，就用 Try；真正意外（文件不存在、网络断、数据库连接失败）才让异常往上冒，由统一异常处理层（Day 49）兜住。
+
+```csharp
+// 反例：脏数据多时异常开销主导，且 catch 范围容易写宽
+static decimal ParseBad(string? s)
+{
+    try { return decimal.Parse(s); }
+    catch (FormatException) { return 0m; }    // 只吞了 FormatException，OverflowException 漏了
+}
+
+// 推荐：失败是普通分支
+static decimal ParseGood(string? s) =>
+    decimal.TryParse(s, out decimal value) ? value : 0m;
+
+string[] inputs = { "1.50", "abc", "", "99999999999999999999999999999999999", "2.00" };
+decimal sum = 0m;
+int failed = 0;
+foreach (string s in inputs)
+{
+    if (decimal.TryParse(s, out decimal v)) sum += v;
+    else failed++;
+}
+Console.WriteLine($"合计 {sum}，跳过 {failed} 条");   // 3.50，跳过 3 条
+```
+
+## 11. `TryParse` 内部做了什么：样式、文化、溢出
+
+`TryParse` 不是简单包一层 try/catch，它走的是**数字解析状态机**：按 `NumberStyles` 允许的成分（前导/尾随空白、符号、千分位、小数点、指数）逐字符扫描，同时用 `CultureInfo` 决定小数分隔符（`1,234.50` 在 `en-US` 与 `de-DE` 含义完全相反）、负号与货币符号；每一步都用**溢出检测**累积到目标类型，超过范围直接返回 `false` 而不是抛 `OverflowException`。`null`、空串、纯空白、非法字符、溢出全部收敛成 `false`，`out` 值为 `default`。
+
+金额解析务必用 `decimal.TryParse` 并显式给 `CultureInfo.InvariantCulture`（或业务约定文化），否则同一份 CSV 在不同区域设置的机器上会算出不同金额；`decimal` 字面量带 `m`。`DateTime.TryParse` 有歧义风险（`03/04/2026` 是 3 月 4 日还是 4 月 3 日），格式固定的接口用 `TryParseExact` 配精确格式与 `DateTimeStyles`。`Enum.TryParse` 有个坑：数字字符串即使不在枚举定义里也可能返回 `true`（转成底层整数），要用 `Enum.IsDefined` 再确认——本讲不定义 PRD 业务枚举，只说明解析层面的行为。
+
+```csharp
+using System.Globalization;
+
+const NumberStyles Styles = NumberStyles.Number;   // 允许千分位、小数点、空白
+var culture = CultureInfo.InvariantCulture;
+
+bool ok = decimal.TryParse("1,234.50", Styles, culture, out decimal amount);
+Console.WriteLine($"{ok} / {amount}");             // True / 1234.50
+
+// 文化影响：同一字符串在 de-DE 下含义不同
+decimal.TryParse("1,234.50", Styles, new CultureInfo("de-DE"), out decimal german);
+Console.WriteLine(german);
+
+// 金额字面量仍用 m，解析结果参与精确计算
+decimal total = amount + 0.50m;
+
+bool exact = DateTime.TryParseExact("2026-12-20", "yyyy-MM-dd",
+    culture, DateTimeStyles.None, out DateTime day);
+Console.WriteLine($"{exact} / {day:yyyy-MM-dd}");
+```
+
+## 12. Try 模式与返回契约的取舍
+
+Try 模式的强项是「成败 + 结果」一次给全且零异常；弱项是**只有一个 bool，无法说明失败原因**。公司里按需求选：
+
+- `bool TryXxx(out T)`：调用方只关心「有没有」，失败统一兜底（键不存在、格式不对）；
+- `T?`（返回可空引用 / `Nullable<T>`）：只需要值、失败就是「没有」，语义最轻；
+- 自定义 `Result<T>`（含错误码/错误列表）：需要区分「不存在 / 状态冲突 / 权限不足」并映射成不同状态码（Day 13 的服务层结果类型）；
+- 异常：真正意外、且调用链上层会统一处理。
+
+不要把 Try 方法设计成「失败时还可能抛异常」——那会毁掉调用方写卫语句的前提。也不要用魔法值表达失败（`return -1` 表示找不到），`-1` 与合法数据无法区分，正是 `out` + `bool` 要解决的问题。
+
+```csharp
+public enum ImportError { None, BadFormat, OutOfRange, Duplicate }
+
+public class ParseResult
+{
+    public bool IsSuccess => Error == ImportError.None;
+    public ImportError Error { get; init; }
+    public decimal Amount { get; init; }
+}
+
+// 需要区分失败原因时，bool 就不够用了
+static ParseResult ParseAmount(string? text)
+{
+    if (!decimal.TryParse(text, NumberStyles.Number,
+            CultureInfo.InvariantCulture, out decimal amount))
+        return new ParseResult { Error = ImportError.BadFormat };
+    if (amount < 0m || amount > 1_000_000m)
+        return new ParseResult { Error = ImportError.OutOfRange };
+    return new ParseResult { Amount = amount };
+}
+
+Console.WriteLine(ParseAmount("abc").Error);       // BadFormat
+Console.WriteLine(ParseAmount("2000000").Error);   // OutOfRange
+Console.WriteLine(ParseAmount("125.50").Amount);   // 125.50
+```
+
+## 13. 卫语句链与多层组合
+
+真实业务里 Try 方法很少单独出现，而是**层层递进的卫语句链**：先解析输入 → 再查索引 → 再校验业务条件 → 最后写回。每层 `if (!Try...) return 明确结果;`，整个方法没有嵌套深渊、没有异常控制流程，读起来就是一条直线。多层字典查找要逐层给兜底（键不存在 ≠ 值为 null），不要把 `TryGetValue` 的 `true` 当成「值一定可用」——值类型可为 `default`，引用类型可为 `null`。
+
+```csharp
+static string DescribeOrder(
+    IReadOnlyDictionary<int, string> customers,
+    IReadOnlyDictionary<int, decimal> amounts,
+    string? orderIdText)
+{
+    if (!int.TryParse(orderIdText, out int orderId) || orderId <= 0)
+        return "订单号无效";
+
+    if (!customers.TryGetValue(orderId, out string? customer) || customer is null)
+        return $"订单 {orderId} 没有客户";
+
+    if (!amounts.TryGetValue(orderId, out decimal amount))
+        return $"客户 {customer} 的订单金额缺失";
+
+    return $"{customer}：{amount}";
+}
+
+var names = new Dictionary<int, string> { [1] = "John", [2] = null! };
+var money = new Dictionary<int, decimal> { [1] = 100.50m };
+Console.WriteLine(DescribeOrder(names, money, "1"));      // John：100.50
+Console.WriteLine(DescribeOrder(names, money, "2"));      // 订单 2 没有客户
+Console.WriteLine(DescribeOrder(names, money, "abc"));    // 订单号无效
+```
+
+## 14. 原子性 TryXxx：返回 false 时状态不变
+
+`TryAdd`、`TryUpdate`、`TryRemove(key, out value)`、`TryDequeue`、`TryPop` 这类方法除了「不抛异常」，还有一层**原子性契约**：返回 `false` 表示这一轮操作没生效，**原状态保持不变**（`TryAdd` 失败不覆盖原值、`TryRemove` 失败不删任何东西）。这让调用方可以安全地写「尝试失败就走兜底」，不必担心副作用已经发生一半。
+
+在多线程下这层契约由内部同步保证（`ConcurrentDictionary` 用分段/细粒度锁与原子比较交换），但要注意 `GetOrAdd` 的**工厂可能被调用多次**，只是最终只有一个值生效——工厂里别做有副作用的操作。普通 `Dictionary` 的 `TryAdd` 不是线程安全的，并发写入仍要用并发集合（第 14 节专题内容）。
+
+```csharp
+var map = new Dictionary<int, string> { [1] = "A" };
+
+Console.WriteLine(map.TryAdd(1, "B"));       // False
+Console.WriteLine(map[1]);                   // A，原值未被覆盖
+
+if (map.TryRemove(1, out string? removed))
+    Console.WriteLine($"移除：{removed}");    // 拿到被删的值做后续处理
+Console.WriteLine(map.TryRemove(1, out _));  // False，状态无变化
+
+// 条件更新：先读旧值、判断业务条件、再写回（Try 家族与索引器配合）
+if (map.TryGetValue(2, out string? current) && current.Length > 0)
+    map[2] = current + "·已审核";
+```
+
+## 15. BCL 里的 Try 变体与命名约定
+
+「Try」在 .NET 里是一个**稳定约定**：看到 `Try` 开头基本可以预期「返回 `bool`、用 `out` 带结果、失败不抛异常」，但结果参数的位置与附加参数不固定。常见变体：`int.TryParse` / `decimal.TryParse`（解析）、`Dictionary.TryGetValue`（查找）、`HashSet<T>.TryGetValue`（拿集合里实际存着的等价对象）、`CollectionExtensions.TryAdd` / `TryUpdate`（写入）、`Queue<T>.TryDequeue` / `Stack<T>.TryPop` / `TryPeek`（消费）、`Enumerable.TryGetNonEnumeratedCount`（不枚举就能拿到 Count 时返回 true）、`Utf8Formatter.TryFormat` / `Span<T>.TryCopyTo`（零分配写入缓冲区）、`ConcurrentDictionary.TryRemove`。
+
+`TryGetNonEnumeratedCount` 这类「优化型 Try」很实用：能白拿 Count 就避免一次 `Count()` 枚举，不能就老实枚举，失败不是错误而是「走慢路径」。别把所有失败都当成异常，也别把 `Try` 方法包装成抛异常的辅助方法——那等于把约定反过来用。
+
+```csharp
+IEnumerable<int> source = new List<int> { 1, 2, 3 };
+if (source.TryGetNonEnumeratedCount(out int count))
+    Console.WriteLine($"无需枚举：{count}");       // 3
+else
+    Console.WriteLine($"枚举后：{source.Count()}");
+
+var buffer = new char[8];
+if (125.50m.TryFormat(buffer.AsSpan(), out int written,
+        provider: CultureInfo.InvariantCulture))
+    Console.WriteLine(new string(buffer, 0, written));   // 125.50，无中间字符串分配
+
+var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ABC" };
+if (set.TryGetValue("abc", out string? actual))
+    Console.WriteLine(actual);                          // ABC，拿到集合里存的原值
+```
+
+## 16. 综合：批量导入解析器
+
+把 `TryParse` 家族、卫语句链、多层 `TryGetValue`、自定义 `TryXxx`、`TryAdd` 的原子性合成公司里常见的 CSV/接口批量导入：逐行解析、逐行给结果（成功数/跳过数/原因），**不因一条脏数据中断整批**，不抛异常当流程控制，金额用 `decimal` 带 `m`、可空写 `T?`。
+
+```csharp
+using System.Globalization;
+
+public record ImportRow(string? IdText, string? Title, string? AmountText);
+public record ImportOutcome(int Succeeded, int Skipped, IReadOnlyList<string> Errors);
+
+static ImportOutcome Import(
+    IReadOnlyList<ImportRow> rows,
+    Dictionary<int, decimal> store)
+{
+    int ok = 0, skipped = 0;
+    var errors = new List<string>();
+
+    for (int i = 0; i < rows.Count; i++)
+    {
+        var row = rows[i];
+        if (!int.TryParse(row.IdText, out int id) || id <= 0)
+        { skipped++; errors.Add($"第 {i + 1} 行：Id 无效"); continue; }
+
+        if (string.IsNullOrWhiteSpace(row.Title))
+        { skipped++; errors.Add($"第 {i + 1} 行：标题为空"); continue; }
+
+        if (!decimal.TryParse(row.AmountText, NumberStyles.Number,
+                CultureInfo.InvariantCulture, out decimal amount))
+        { skipped++; errors.Add($"第 {i + 1} 行：金额格式错误"); continue; }
+
+        if (amount < 0m || amount > 1_000_000m)
+        { skipped++; errors.Add($"第 {i + 1} 行：金额超出范围"); continue; }
+
+        if (!store.TryAdd(id, amount))        // 原子性：重复 Id 不覆盖原值
+        { skipped++; errors.Add($"第 {i + 1} 行：Id {id} 重复"); continue; }
+
+        ok++;
+    }
+    return new ImportOutcome(ok, skipped, errors);
+}
+
+var rows = new List<ImportRow>
+{
+    new ImportRow("1", "报价 A", "1,234.50"),
+    new ImportRow("2", "报价 B", "abc"),
+    new ImportRow("2", "报价 C", "50.00"),
+    new ImportRow("x", "报价 D", "10.00"),
+};
+
+var store = new Dictionary<int, decimal>();
+ImportOutcome result = Import(rows, store);
+Console.WriteLine($"成功 {result.Succeeded}，跳过 {result.Skipped}");
+foreach (string e in result.Errors) Console.WriteLine(e);
+Console.WriteLine(store.TryGetValue(1, out decimal a) ? a : 0m);   // 1234.50
+```

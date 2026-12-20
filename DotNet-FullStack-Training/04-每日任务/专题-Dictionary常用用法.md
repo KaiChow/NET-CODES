@@ -328,3 +328,201 @@ var allowedTasks = inMemory.Where(x => allowedIds.Contains(x.Id))
 foreach (int id in allowedIds)
     Console.WriteLine(index.TryGetValue(id, out Customer? c) ? c.Name : "客户不存在");
 ```
+
+## 16. 哈希表结构与一次查找到底做了什么
+
+`Dictionary<TKey,TValue>` 的内部不是「一堆键值对」，而是**两个数组**：`int[] buckets`（桶，长度是素数）与 `Entry[] entries`（连续存放 `hashCode` / `next` / `key` / `value`）。`Entry.next` 把哈希到同一个桶的条目串成一条链（冲突链），删除产生的空槽用 `freeList` 串起来复用，避免数组里出现空洞。
+
+一次 `TryGetValue(key, out value)` 的过程：
+1. 用比较器算 `key.GetHashCode()`，取非负后 `hashCode % buckets.Length` 得到**桶下标**；
+2. 沿 `buckets[i]` 指向的 `entries` 冲突链逐个走 `next`；
+3. 先比 `hashCode` 快速跳过，再用比较器的 `Equals` **二次确认**（哈希相同不代表键相同）；
+4. 命中返回 `true` + 值，链走完返回 `false`，`value = default`。
+
+所以平均是 O(1)（哈希均匀时链极短），最坏是 O(n)（所有键哈希冲突，退化成链表扫描）。这也解释了为什么「键的哈希质量」比「字典容量」更影响性能，以及为什么 `ContainsKey` + 索引器是**两次完整查找**而 `TryGetValue` 只有一次。
+
+```csharp
+// 同样的查找语义，走一次还是两次哈希 + 链遍历，差别在原理层
+var map = new Dictionary<int, string> { [1] = "A" };
+
+// 反例：ContainsKey 一次查找，map[1] 又一次查找
+if (map.ContainsKey(1)) Console.WriteLine(map[1]);
+
+// 正解：一次查找同时拿成败与值
+if (map.TryGetValue(1, out string? v)) Console.WriteLine(v);
+
+// 自定义键的哈希质量差 → 全部挤在一个桶，退化成 O(n)（类定义放在片段末尾）
+public sealed class BadKey
+{
+    public int Id { get; init; }
+    public override int GetHashCode() => 1;                 // 所有键同哈希
+    public override bool Equals(object? obj) => obj is BadKey k && k.Id == Id;
+}
+```
+
+## 17. 扩容、重哈希与「为什么枚举顺序不确定」
+
+插入时若 `entries` 用满，字典会**扩容到下一个更大的素数容量并整体重哈希**：重新分配 `buckets` 与 `entries`、把每个键按新容量重新算桶下标、重建冲突链。这是一次 O(n) 的暂停，批量灌数据前用 `EnsureCapacity(n)` 或构造函数容量可完全避开；`TrimExcess()` 则是反向收缩（又一次重哈希），只在数据量稳定后调用。
+
+删除不会移动其他元素，只是把槽位挂进 `freeList` 复用；**新插入的条目可能占用被删条目留下的槽位**。因此 `foreach (var kv in map)` 的顺序是 `entries` 数组的物理槽序，受插入/删除/扩容历史影响，**不是插入顺序、也不是键的排序结果，且不做任何保证**。展示、分页、生成报表前必须显式 `OrderBy`（第 5 节已讲），不要把枚举顺序当契约——这也是「字典无序」的物理原因。
+
+```csharp
+var map = new Dictionary<int, string>();
+map.EnsureCapacity(10_000);          // 一次预分配，避免灌数据时反复扩容重哈希
+
+map[1] = "A"; map[2] = "B"; map[3] = "C";
+map.Remove(2);
+map[4] = "D";                        // 可能复用 2 留下的槽位
+
+foreach (var kv in map)
+    Console.WriteLine($"{kv.Key}:{kv.Value}");   // 顺序不保证，别依赖
+
+foreach (var kv in map.OrderBy(x => x.Key))      // 展示前显式排序
+    Console.WriteLine($"{kv.Key}:{kv.Value}");
+
+Console.WriteLine(map.Count);
+```
+
+## 18. `GetHashCode` / `Equals` 契约与键不可变
+
+哈希表的正确性依赖一条硬契约：**`Equals` 判定相等的两个对象必须返回相同的 `GetHashCode`**；反过来哈希相同不要求相等（所以第 16 节还要二次确认）。自定义比较器 `IEqualityComparer<T>` 必须同时实现 `Equals` 与 `GetHashCode`，且两者用**同一组字段**；只改 `Equals` 会造出「内容相同却查不到」的键（第 8 节已讲现象，这里是根因）。
+
+**键放进字典后，参与哈希/相等判断的字段不能变**：插入时按旧哈希放进某个桶，改字段后新哈希指向另一个桶，`TryGetValue` 永远找不到，但条目还在 `entries` 里占着 `Count`——典型的「幽灵键」。要改就先 `Remove` 再重新 `Add`。字符串键在 .NET 里默认使用**随机化哈希**（进程级种子），防止攻击者构造大量同哈希字符串把字典退化成 O(n)（哈希碰撞 DoS），所以字符串哈希值不跨进程稳定、也不要持久化。`ValueTuple` 复合键（第 12 节）由运行时把各字段哈希组合，比手工拼字符串可靠且无分隔符歧义。
+
+```csharp
+public sealed class CustomerKey : IEquatable<CustomerKey>
+{
+    public int CustomerId { get; init; }
+    public int TaskId { get; init; }
+
+    public bool Equals(CustomerKey? other) =>
+        other is not null && CustomerId == other.CustomerId && TaskId == other.TaskId;
+    public override bool Equals(object? obj) => Equals(obj as CustomerKey);
+    public override int GetHashCode() => HashCode.Combine(CustomerId, TaskId);  // 同一组字段
+}
+
+var byKey = new Dictionary<CustomerKey, decimal>();
+byKey[new CustomerKey { CustomerId = 1, TaskId = 2 }] = 100.50m;
+Console.WriteLine(byKey.TryGetValue(new CustomerKey { CustomerId = 1, TaskId = 2 },
+    out decimal amount) ? amount : 0m);     // 100.50
+
+// 键可变 = 幽灵键（反例，别这么写）
+var mutable = new Dictionary<string, int>();
+string key = "A";
+mutable[key] = 1;
+key = "B";                                  // string 本身不可变，变量换指向不影响已存的键
+Console.WriteLine(mutable.TryGetValue("A", out int x) ? x : -1);   // 1，键仍是 "A"
+```
+
+## 19. 三种字典的选型：普通 / 并发 / 冻结
+
+| 类型 | 适用 | 关键差异 |
+|---|---|---|
+| `Dictionary<K,V>` | 单线程、请求内局部索引 | 最快、最省内存，**非线程安全**，并发写会破坏内部结构 |
+| `ConcurrentDictionary<K,V>` | 多线程共享缓存 | 细粒度锁/原子操作，`TryAdd`/`TryUpdate`/`GetOrAdd` 线程安全；枚举是快照式弱一致，不抛版本异常 |
+| `FrozenDictionary<K,V>` | 构建一次、只读高频查 | 构建期花成本重排数据优化读取，构建后不可改，读性能最好 |
+
+`GetOrAdd` 有个容易踩的点：**工厂可能被调用多次**（多个线程同时发现键缺失，各算一次），最终只有一个值被接纳，其余结果丢弃——工厂里别做写库、发消息、累加计数这类副作用。`ConcurrentDictionary` 的 `AddOrUpdate` 更新工厂同理可能重试。请求内的临时索引用普通 `Dictionary` 即可（每次请求新建、无共享），全局缓存才需要并发字典（第 14 节）。另外 `Dictionary` 的 `_version` 与 `List<T>` 类似：foreach 期间改结构会抛 `InvalidOperationException`，并发字典不会。
+
+```csharp
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
+
+// 请求内索引：普通字典，无共享、最快
+var local = new Dictionary<int, decimal> { [1] = 10m };
+
+// 全局缓存：并发字典，工厂只做纯计算
+var cache = new ConcurrentDictionary<int, string>();
+string name = cache.GetOrAdd(1, id => $"客户{id}");
+
+// 只读配置表：冻结字典
+var config = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+{ ["PageSize"] = "20" }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+Console.WriteLine($"{local.Count}/{name}/{config.Count}");
+```
+
+## 20. 真实用法：批量导入的重复键策略与失败收集
+
+`ToDictionary` 遇重复键抛 `ArgumentException`（适合「重复即数据错误、必须暴露」），但**外部导入数据几乎总有重复**，正确做法是先决定策略：保留第一条（`GroupBy` + `First`）、保留最后一条（循环 `TryAdd` 后索引器覆盖）、或把冲突**收集成可读结果**交给调用方，而不是让整批因一条数据崩掉。`TryAdd` 的原子性（返回 false 不改原值）正好用来做「重复检测 + 保留原值」；要覆盖则显式用索引器，意图清楚。
+
+分组统计时字典是累加器的天然容器：`TryGetValue` 拿旧值 → 加新值 → 写回，比 `GroupBy` 更适合流式处理（不必先把整个列表装进内存）。金额累加一律 `decimal`（字面量带 `m`），失败给明确结果（`false` / 空集合 / 错误列表），不把异常当流程控制。
+
+```csharp
+public record ImportResult(int Added, IReadOnlyList<string> Conflicts);
+
+static ImportResult ImportRows(IReadOnlyList<(int Id, string Title, decimal Amount)> rows,
+                               Dictionary<int, decimal> target)
+{
+    int added = 0;
+    var conflicts = new List<string>();
+
+    foreach (var row in rows)
+    {
+        if (row.Id <= 0) { conflicts.Add($"Id {row.Id} 无效"); continue; }
+
+        if (!target.TryAdd(row.Id, row.Amount))     // 原子：重复不覆盖原值
+        { conflicts.Add($"Id {row.Id} 重复，保留原值 {target[row.Id]}"); continue; }
+
+        added++;
+    }
+    return new ImportResult(added, conflicts);
+}
+
+var target = new Dictionary<int, decimal>();
+var result = ImportRows(
+    new[] { (1, "A", 100.50m), (2, "B", 200m), (1, "C", 300m), (0, "D", 10m) }, target);
+Console.WriteLine($"新增 {result.Added}，冲突 {result.Conflicts.Count}");
+foreach (string c in result.Conflicts) Console.WriteLine(c);
+
+// 字典当累加器：流式统计，不装整个列表
+var totals = new Dictionary<string, decimal>();
+foreach (var row in new[] { ("A", 10m), ("B", 20m), ("A", 5m) })
+{
+    decimal old = totals.TryGetValue(row.Item1, out decimal v) ? v : 0m;
+    totals[row.Item1] = old + row.Item2;
+}
+Console.WriteLine(totals["A"]);      // 15
+```
+
+## 21. 综合：一次索引构建 + 查找 + 统计 + 失败收集
+
+把哈希原理、容量预分配、比较器、一次查找、无序性、并发边界、失败收集串成公司里完整的一段：从外部列表建索引（重复键给明确结果而非异常）、按 Id 查并逐层兜底、按字符串键忽略大小写查、分组累加金额、展示前显式排序、对外返回只读契约。每个失败点都有可读结果，金额 `decimal` 带 `m`，可空写 `T?`。
+
+```csharp
+static IReadOnlyDictionary<int, decimal> BuildIndex(
+    IReadOnlyList<(int Id, decimal Amount)> rows, List<string> errors)
+{
+    var index = new Dictionary<int, decimal>(capacity: rows.Count);   // 预分配，避免重哈希
+    foreach (var row in rows)
+        if (!index.TryAdd(row.Id, row.Amount))                        // 一次哈希查找
+            errors.Add($"Id {row.Id} 重复，保留 {index[row.Id]}");
+    return index;
+}
+
+var errors = new List<string>();
+IReadOnlyDictionary<int, decimal> index = BuildIndex(
+    new[] { (1, 100.50m), (2, 200m), (1, 300m) }, errors);
+foreach (string e in errors) Console.WriteLine(e);
+
+static string Describe(IReadOnlyDictionary<int, decimal> index, int id) =>
+    index.TryGetValue(id, out decimal amount) ? $"{id}: {amount}" : $"Id {id} 不存在";
+
+Console.WriteLine(Describe(index, 1));       // 1: 100.50
+Console.WriteLine(Describe(index, 99));      // Id 99 不存在
+
+// 忽略大小写的字符串键 + 展示前排序
+var byCode = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase)
+{ ["ABC"] = 10m, ["abd"] = 20m };
+foreach (var kv in byCode.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+    Console.WriteLine($"{kv.Key}:{kv.Value}");
+
+// 分组累加：字典当累加器
+var byGroup = new Dictionary<string, decimal>();
+foreach (var (group, amount) in new[] { ("A", 10m), ("B", 20m), ("A", 5m) })
+{
+    decimal old = byGroup.TryGetValue(group, out decimal v) ? v : 0m;
+    byGroup[group] = old + amount;
+}
+Console.WriteLine(byGroup["A"]);             // 15
+```
