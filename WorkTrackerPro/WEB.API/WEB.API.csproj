@@ -1,13 +1,49 @@
+<!--
+  项目文件说明（MSBuild 视角）
+  Sdk="Microsoft.NET.Sdk.Web" 表示 Web SDK：在普通 SDK 之上默认引入 ASP.NET Core 的
+  框架引用（Microsoft.AspNetCore.App 共享框架）、wwwroot/静态文件与 Razor 相关目标，
+  并把 ImplicitUsings 的默认 using 集合扩充为 Web 那一套（详见下方可空/隐式 using 说明）。
+  版本口径遵循训练基线，不擅自升级：net10.0 + EF Core 10.0.15。
+-->
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
+    <!-- 目标框架：决定可用的 BCL/ASP.NET Core API 与编译语言版本；
+         也决定 dotnet build 输出到 bin/Debug/net10.0。 -->
     <TargetFramework>net10.0</TargetFramework>
+    <!-- 启用可空引用类型（NRT）：string 与 string? 成为不同类型，
+         编译器据此在编译期追踪可能的 null，并让 EF Core 推断列的可空性
+         （string? → NULL 列，string → NOT NULL 列）。 -->
     <Nullable>enable</Nullable>
+    <!-- 隐式 using：由 SDK 生成 obj/.../GlobalUsings.g.cs，自动引入 System、System.Linq、
+         System.Threading.Tasks、Microsoft.AspNetCore.*、Microsoft.Extensions.* 等命名空间。
+         注意它不包含 Microsoft.EntityFrameworkCore —— 所以 Program.cs 与 Controller
+         必须显式 using Microsoft.EntityFrameworkCore，否则 UseSqlServer / ToListAsync
+         这些扩展方法不可见（曾导致 CS0411 编译失败）。 -->
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- 内置 OpenAPI 文档生成：支撑 Program.cs 里的 AddOpenApi() / MapOpenApi()。 -->
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.16" />
+    <!-- EF Core 设计时包：dotnet ef 命令行（migrations add/list/script、dbcontext info）
+         靠它在设计时构造 DbContext 并读取模型元数据。
+         PrivateAssets=all 表示不向引用本项目的下游项目传递该依赖；
+         IncludeAssets 精确到设计时所需的资产，避免把工具包带进运行时发布产物。 -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.15">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <!-- SQL Server provider：运行时真正需要的包，负责把 LINQ 表达式树翻译为 T-SQL、
+         生成 Migration 的 Up/Down、执行迁移脚本。版本与 Design 包保持一致。 -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.15" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 仅让空目录在 IDE 中显示（空文件夹不进版本库）。
+         为后续 Service 层预留：PRD 的链路是 Controller → Service → DbContext，
+         当前 Controller 直接注入 DbContext 属训练期过渡形态。 -->
+    <Folder Include="Services\" />
   </ItemGroup>
 
 </Project>

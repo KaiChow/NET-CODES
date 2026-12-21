@@ -150,7 +150,7 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 ```text
 dotnet ef migrations add InitialCreate --project api/WorkTrackerPro.Api.csproj --output-dir Data/Migrations
 dotnet ef migrations list --project api/WorkTrackerPro.Api.csproj --no-build
-dotnet ef migrations script --project api/WorkTrackerPro.Api.csproj --no-build -o api/Data/Migrations/InitialCreate.sql
+dotnet ef migrations script --project api/WorkTrackerPro.Api.csproj --no-build -o Data/Migrations/InitialCreate.sql
 ```
 
 看到什么算对：第一条生成 `api/Data/Migrations/<时间戳>_InitialCreate.cs`、`_InitialCreate.Designer.cs` 和 `AppDbContextModelSnapshot.cs`；第二条列出 `InitialCreate (Pending)`；第三条生成 `.sql` 脚本，打开能看到：

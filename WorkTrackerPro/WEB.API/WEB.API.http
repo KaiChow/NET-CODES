@@ -1,6 +1,14 @@
+# .http 文件是 IDE（Visual Studio / VS Code REST Client）使用的请求脚本，
+# 不参与编译、不影响运行时配置，只用于手工冒烟测试接口。
+# 以 @ 开头定义变量，用 {{变量名}} 引用；### 用来分隔多个独立请求。
+
+# 与 Properties/launchSettings.json 中 http profile 的 applicationUrl 保持一致
 @WEB.API_HostAddress = http://localhost:5058
 
-GET {{WEB.API_HostAddress}}/weatherforecast/
+# 对应 WorkItemsController 的 [Route("api/[controller]")] + [HttpGet]：
+# 类级路由令牌 [controller] 展开成 WorkItems，故路径为 /api/WorkItems（路由不区分大小写）。
+# 响应是 PagedResult<WorkItemListItemDto> 的 camelCase JSON，含 items / totalCount / pageNumber / pageSize。
+GET {{WEB.API_HostAddress}}/api/workitems
 Accept: application/json
 
 ###
