@@ -268,3 +268,47 @@ public static class CombinedDemo
     }
 }
 ```
+
+## 10. 最后. 综合：从原理反推写法 / 边界与失败结果
+
+把前 9 节的机制反推成写法：Lambda 是委托或表达式树 → 传给 `IEnumerable<T>` 的是 `Func<>` 委托（编译后 IL、立即执行），传给 `IQueryable<T>` 的是 `Expression<Func<>>`（一棵可翻译的语法树，由 EF Core 转成 SQL，第 14 课展开）；迭代器是**状态机** → `Where` / `Select` 返回的是惰性序列，只有 `foreach` / `ToList` / `Count` 才真正执行，所以多次遍历会重复执行同一段查询，需要复用就先 `ToList()` 固定快照；`async` 也是状态机 → `await` 释放线程而非阻塞线程，CPU 密集操作套 `async` 不会变快，只有 I/O 才受益；`CancellationToken` 沿调用链传递 → 取消是**预期内分支**，应在边界处转成明确结果。
+
+选型也能从原理推出：`First` 空序列抛异常、`FirstOrDefault` 给 `null`/默认值、`Single` 要求恰好一个（多一个也抛），所以「按 Id 点查」用 `FirstOrDefault` + 判空，`ToList` 只放在需要物化处，`Any()` 判空集合比 `Count() > 0` 少走一趟，排序要稳定用 `OrderBy(...).ThenBy(...)` 而不是 `List.Sort`。捕获变量的陷阱来自闭包把局部变量提升到编译器生成的类里：`for` 循环里捕获 `i` 要注意 C# 5 之后 `foreach` 变量每轮新副本而 `for` 变量是同一个，延迟执行时读到的可能是最终值。
+
+边界与失败结果清单：空序列 → `FirstOrDefault` 返回 `null` + 文案「查无此任务」，聚合给 `0m`；`Task.WhenAll` 中任一失败 → 抛出的异常是第一个，但其余任务仍在跑，要用 `await Task.WhenAll` 并在外层统一处理；取消 → `OperationCanceledException`，在入口转成「已取消」结果；`EF Core` 无法翻译的表达式 → 运行时抛「could not be translated」，所以表达式树里别塞 C# 专有方法；多次枚举延迟序列 → 结果可能不一致，先物化。每条分支都给可读的确定结果，不靠异常传播到调用方。
+
+```csharp
+// 从原理反推的一屏速查：延迟执行、表达式树、异步失败分支
+IEnumerable<TaskItem> query = items.Where(x => x.EstimateHours > 0m);  // 尚未执行
+var snapshot = query.ToList();                       // 一次物化，之后复用不重复跑
+Console.WriteLine($"共 {snapshot.Count} 项");
+
+TaskItem? first = snapshot.FirstOrDefault(x => x.Id == 99);
+Console.WriteLine(first?.Title ?? "查无此任务");       // 空结果：明确文案
+
+decimal total = 0m;
+foreach (var x in snapshot) total += x.EstimateHours;
+Console.WriteLine(total == 0m ? "合计 0.00" : $"合计 {total:N2}");
+
+// 表达式树形态：同一段谓词，EF Core 侧翻译成 SQL（Day 14）
+System.Linq.Expressions.Expression<Func<TaskItem, bool>> expr
+    = x => x.EstimateHours > 0m;
+Console.WriteLine(expr.Body.NodeType);                // GreaterThan，说明是树不是委托
+
+// 取消是预期内分支：在边界转成明确结果
+static async Task<string> LoadAsync(IEnumerable<TaskItem> src,
+                                   CancellationToken ct)
+{
+    try
+    {
+        await Task.Delay(10, ct);
+        var list = src.ToList();
+        return list.Count == 0 ? "无数据" : $"载入 {list.Count} 项";
+    }
+    catch (OperationCanceledException)
+    {
+        return "已取消";                              // 明确结果，不向上抛
+    }
+}
+Console.WriteLine(await LoadAsync(snapshot, CancellationToken.None));
+```

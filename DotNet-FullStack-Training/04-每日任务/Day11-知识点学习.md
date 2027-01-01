@@ -12,6 +12,48 @@
 
 幂等性不是理论：网络超时后客户端/网关自动重试时，非幂等接口会重复下单。公司里对 POST 通常配幂等键或业务唯一约束（后续课程展开）。请求/响应 body 默认 JSON，ASP.NET Core 用 `System.Text.Json` 序列化，属性名按配置做 camelCase，对标前端直接拿到的对象。
 
+```csharp
+// 方法语义落到 Action 上：安全/幂等由方法决定，不由实现「注意一下」保证
+[ApiController]
+[Route("api/workitems")]
+public sealed class MethodSemanticsController : ControllerBase
+{
+    // GET：安全 + 幂等。只读，可被缓存/预取；重试不会改数据
+    [HttpGet("{id:int}")]
+    public ActionResult<WorkItem> Get(int id)
+        => DemoStore.Items.TryGetValue(id, out var x) ? x : NotFound();
+
+    // PUT：幂等。对同一 URI 重复提交，最终状态一致（覆盖式整体替换）
+    [HttpPut("{id:int}")]
+    public IActionResult Put(int id, [FromBody] WorkItem incoming)
+    {
+        if (!DemoStore.Items.ContainsKey(id)) return NotFound();
+        incoming.Id = id;                       // 路径参数决定资源，忽略 body 里的 Id
+        DemoStore.Items[id] = incoming;
+        return NoContent();                      // 204，重复 PUT 结果相同
+    }
+
+    // POST：非幂等。重试会再建一条，所以用幂等键先去重再创建
+    [HttpPost]
+    public IActionResult Post([FromBody] WorkItem incoming,
+                             [FromHeader(Name = "Idempotency-Key")] string? key)
+    {
+        if (string.IsNullOrEmpty(key))
+            return BadRequest(new ProblemDetails { Title = "缺少幂等键", Status = 400 });
+        if (DemoStore.SeenKeys.Contains(key))
+            return Ok(DemoStore.ByKey[key]);     // 重试：返回首次结果，不重复建单
+        var entity = new WorkItem { Id = DemoStore.NextId(), Title = incoming.Title };
+        DemoStore.SeenKeys.Add(key); DemoStore.ByKey[key] = entity;
+        return CreatedAtAction(nameof(Get), new { id = entity.Id }, entity);  // 201 + Location
+    }
+
+    // DELETE：幂等。删一次与删多次最终状态一致，首次 204、后续 404
+    [HttpDelete("{id:int}")]
+    public IActionResult Delete(int id)
+        => DemoStore.Items.Remove(id) ? NoContent() : NotFound();
+}
+```
+
 ## 2. REST 资源设计与 URI 约定
 
 REST 把业务对象当**资源**：URI 用复数名词、层级表达从属关系，动作用 HTTP 方法表达，不把动词写进路径（`/api/workitems/7` 而不是 `/api/getWorkItem?id=7`）。集合用 `/api/workitems`，单条用 `/api/workitems/{id}`，从属资源用 `/api/workitems/{id}/comments`。筛选、排序、分页属于集合的**查询参数**（`?status=Open&pageIndex=1`），而 `id` 属于**路径参数**：它标识资源本身。
@@ -245,3 +287,64 @@ public class WorkItemsController : ControllerBase
     }
 }
 ```
+
+## 10. 最后. 综合：从原理反推写法 / 边界与失败结果
+
+把前 9 节的机制反推成 API 写法：请求先进**中间件管道**再进路由 → 认证、异常处理等横切逻辑放中间件，`UseRouting` / `UseAuthorization` / `MapControllers` 顺序不能乱；**特性路由**按「字面量段 > 带约束参数 > 通配参数」匹配 → 冲突路由要用约束或更具体模板消歧，别靠注册顺序碰运气；`[ApiController]` 让模型绑定失败自动变 **400 + ProblemDetails** → Controller 里不必重复写 `ModelState` 检查，但要把 `ProblemDetails` 当成对外契约、不要在错误里泄漏堆栈；`ActionResult<T>` 把「值」和「状态码」合在一个返回类型 → 成功直接 `return item`，失败用 `NotFound()` / `BadRequest()` 等辅助方法，别自己 new `ObjectResult` 拼状态码。
+
+HTTP 方法语义也来自原理：GET / HEAD 应**安全且幂等**，PUT 幂等、POST 不幂等 → 别用 GET 做状态流转；URI 是资源不是动作 → `/api/workitems/7` 而不是 `/api/getWorkItem?id=7`；状态码是机器可读的分支结果 → 200 带体、201 带 `Location`、204 无体、400 参数问题、404 资源不存在、405 方法不允许、415 不支持的媒体类型。对标前端 fetch，TS 侧只关心 `response.ok` 与 JSON，C# 侧必须把每个失败分支编码成明确的状态码与 `ProblemDetails`，这是后端与前端在错误处理上最大的分工差异。
+
+```csharp
+// 从原理反推的一屏速查：路由约束 + 自动 400 + 明确失败结果
+[ApiController]
+[Route("api/[controller]")]
+public sealed class WorkItemsBoundaryController : ControllerBase
+{
+    // 约束不匹配 → 404，不进方法体；id 非 int 或 < 1 不会触发业务代码
+    [HttpGet("{id:int:min(1)}")]
+    public ActionResult<WorkItem> GetById(int id)
+    {
+        if (!DemoStore.Items.TryGetValue(id, out WorkItem? item))
+            return NotFound(new ProblemDetails
+            {
+                Title = "任务不存在", Status = StatusCodes.Status404NotFound
+            });
+        return item;                                   // 200 + 实体
+    }
+
+    // [ApiController] 自动 400：绑定失败/类型错，进入方法前就被挡回
+    // 本讲只用简单参数，DTO 是 Day 12 的主题
+    [HttpPost]
+    public ActionResult<WorkItem> Create([FromQuery] string title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return BadRequest(new ProblemDetails { Title = "标题必填", Status = 400 });
+
+        var entity = new WorkItem { Id = DemoStore.NextId(), Title = title };
+        DemoStore.Items[entity.Id] = entity;
+        return CreatedAtAction(nameof(GetById), new { id = entity.Id }, entity); // 201 + Location
+    }
+
+    // 分页越界返回空数组，不抛异常、不返回 null
+    [HttpGet]
+    public ActionResult<IEnumerable<WorkItem>> List([FromQuery] int page = 1,
+                                                   [FromQuery] int size = 20)
+    {
+        if (page < 1 || size is < 1 or > 100)
+            return BadRequest(new ProblemDetails { Title = "分页参数越界", Status = 400 });
+        var pageItems = DemoStore.Items.Values
+            .OrderBy(x => x.Id)                     // 依赖 Day 6 的 LINQ
+            .Skip((page - 1) * size).Take(size).ToList();
+        return Ok(pageItems);                       // 空结果 → []，不是 null
+    }
+}
+
+public static class DemoStore
+{
+    public static readonly Dictionary<int, WorkItem> Items = new();
+    private static int _lastId;
+    public static int NextId() => ++_lastId;
+}
+```
+
+边界与失败结果清单：Id 不存在 → 404 + `ProblemDetails`；body 解析失败 / 缺少必填 → 400（自动）；分页参数越界 → 400；路由约束不匹配 → 404；方法不被允许 → 405；`Content-Type` 不符 → 415；空列表 → `[]` 且 200；取消请求 → 客户端断开，服务端 `HttpContext.RequestAborted` 触发。每个分支都是调用方可判断的确定结果，不把异常当流程控制 —— 这与 Day 12 的 DTO 校验、Day 13 的异常中间件、Day 15 的 `DeleteOutcome` 是同一套判断在不同层的延续。

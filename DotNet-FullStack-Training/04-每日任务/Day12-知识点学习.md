@@ -308,3 +308,78 @@ public class WorkItemsController : ControllerBase
     };
 }
 ```
+
+## 9. 最后. 综合：从原理反推写法 / 边界与失败结果
+
+把前 8 节的机制反推成 Controller 写法：**DTO 与实体分离** → 请求用 `CreateXxxRequest` / `UpdateXxxRequest`、响应用 `XxxResponse`，实体只留在存储层，避免把自增 Id、内部状态、导航属性暴露出去或被外部直接写入（over-posting）；`[ApiController]` 自动 400 来自模型绑定 + 数据注解 → 校验规则写在请求 DTO 上，Controller 不再手写 `ModelState`；**POST 非幂等** → 创建返回 201 且带 `Location`，重复提交会产生两条数据，业务上要靠唯一键或幂等键挡住；**PUT 幂等、PATCH 非幂等** → PUT 要全量字段、PATCH 只改给出字段；**204 不能有响应体** → DELETE 成功用 `NoContent()`，别 `return Ok(null)`。
+
+内存集合的线程安全也能从原理推出：ASP.NET Core 每个请求在不同线程上并发执行，`Dictionary` 不是线程安全结构，`++_lastId` 不是原子操作 → 演示用 `lock` 或 `ConcurrentDictionary` + `Interlocked`，生产环境交给数据库 IDENTITY；`decimal` 金额与「明确的失败结果」贯穿所有分支，不把 `KeyNotFoundException` 当流程控制。对标前端 axios/fetch，TS 侧靠 `status` 手动判断，C# 侧由 `ActionResult<T>` + 状态码辅助方法把每件失败编码成机器可读结果，前端不用解析错误文案。
+
+```csharp
+// 从原理反推的一屏速查：DTO 边界 + 幂等语义 + 每条失败给确定状态码
+public static class MemoryWorkItemStore
+{
+    private static readonly Dictionary<int, WorkItemEntity> Items = new();
+    private static int _lastId;
+    private static readonly object Gate = new();
+
+    public static (bool Ok, WorkItemEntity? Entity) TryAdd(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return (false, null);   // 校验失败：明确结果
+        lock (Gate)
+        {
+            int id = ++_lastId;
+            var entity = new WorkItemEntity { Id = id, Title = title };
+            Items[id] = entity;
+            return (true, entity);
+        }
+    }
+
+    public static bool TryGet(int id, out WorkItemEntity? entity)
+    {
+        lock (Gate) return Items.TryGetValue(id, out entity);
+    }
+
+    public static bool TryRemove(int id)
+    {
+        lock (Gate) return Items.Remove(id);
+    }
+}
+
+[ApiController]
+[Route("api/[controller]")]
+public sealed class WorkItemsBoundaryController : ControllerBase
+{
+    [HttpPost]
+    public ActionResult<WorkItemResponse> Create([FromBody] CreateWorkItemRequest request)
+    {
+        var (ok, entity) = MemoryWorkItemStore.TryAdd(request.Title);
+        if (!ok || entity is null)
+            return BadRequest(new ProblemDetails { Title = "标题必填", Status = 400 });
+
+        // 201 + Location：POST 非幂等，客户端据此能取回新资源
+        return CreatedAtAction(nameof(GetById), new { id = entity.Id },
+                                ToResponse(entity));
+    }
+
+    [HttpGet("{id:int}")]
+    public ActionResult<WorkItemResponse> GetById(int id)
+        => MemoryWorkItemStore.TryGet(id, out var e)
+            ? ToResponse(e!)
+            : NotFound(new ProblemDetails { Title = "任务不存在", Status = 404 });
+
+    [HttpDelete("{id:int}")]
+    public IActionResult Delete(int id)
+        => MemoryWorkItemStore.TryRemove(id)
+            ? NoContent()                              // 204 无响应体
+            : NotFound();                                // 404，DELETE 幂等：再删仍 404
+
+    private static WorkItemResponse ToResponse(WorkItemEntity x) => new WorkItemResponse
+    {
+        Id = x.Id, Title = x.Title, Description = x.Description,
+        EstimateHours = x.EstimateHours, CreatedAt = x.CreatedAt,
+    };
+}
+```
+
+边界与失败结果清单：body 缺失或类型不匹配 → 400 `[ApiController]` 自动；标题为空 → 400 + `ProblemDetails`；Id 不存在 → 404（GET/PUT/DELETE 一致）；重复 POST 相同标题 → 两张资源（非幂等），需要幂等就加唯一约束；PUT 缺字段 → 400 或按全量覆盖语义处理，不要静默保留旧值；DELETE 成功 → 204 且无体，重复 DELETE → 404；`TryGetValue` 失败 → `false` + `null`，转成 404；并发 Id 生成 → `lock` 保证不重复。每条分支都是可测试的确定结果，与 Day 10 的事务失败分支、Day 15 的 `DeleteOutcome` 共用同一套判断标准。

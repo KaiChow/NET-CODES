@@ -400,3 +400,63 @@ Console.WriteLine($"成功 {result.Succeeded}，跳过 {result.Skipped}");
 foreach (string e in result.Errors) Console.WriteLine(e);
 Console.WriteLine(store.TryGetValue(1, out decimal a) ? a : 0m);   // 1234.50
 ```
+
+## 17. 综合：从原理反推写法 / 边界与失败结果
+
+把前面 16 节的机制反推成一条可判断的规则链。`out` 是**别名传递**、不是堆分配：CLR 把调用方局部变量的地址传给被调方，被调方直接写那块栈空间，因此 `TryGetValue` / `TryParse` 比「先查一次再取一次」少一趟哈希或解析，也没有装箱成本；但 `out` 参数要求**确定性赋值** —— 被调方法在每条返回路径上都必须给 `out` 赋值，否则编译不通过，这正是「失败时 `out` 必为 `default(T)`」由语言规则保证、而不是靠实现者自觉的原因。异常路径的成本则高得多：抛出时会收集堆栈、做两遍栈展开、进入 CLR 的异常处理管线，比一次 `TryParse` 贵几个数量级，所以判据不是「异常能不能用」，而是「这个失败是否在预期内」：用户输入非法、键不存在、格式不符属于预期内，用 Try；文件被删、连接断开、程序状态被破坏属于意外，才让异常冒泡。
+
+再反推组合写法：多层 `TryXxx` 用**卫语句链**逐层下降，别把布尔结果套进三层嵌套 `if`；`Try` 方法必须**原子** —— 返回 `false` 时不能留下部分修改（先全部校验通过、再一次性写入），否则调用方拿到 `false` 却已经改了状态，比异常更难排查；自己写 `TryXxx` 时命名遵循 BCL 约定（`bool TryXxx(输入..., out T result)`），`result` 只在成功时有效，失败给 `default` 且**不附带错误消息**（需要原因时返回枚举或结果对象，别把 `out string error` 塞进签名）；`TryParse` 要显式传 `NumberStyles` 与 `InvariantCulture`，否则同一段导入脚本在不同区域设置的机器上会把 `1,234.50` 解析成不同结果。对标 TS 的 `Number()` / `parseInt()` 返回 `NaN`，C# 把「成败」与「值」分开，好处是值类型也能用、且能区分「键存在但值为 0」与「键不存在」。
+
+```csharp
+// 从原理反推的一屏速查：卫语句链 + 原子 Try + 每条边界给确定结果
+public static class ImportGuards
+{
+    // 原子 TryXxx：失败时 store 完全不变；out 在每条返回路径都被赋值
+    public static bool TryAddLine(string idText, string amountText,
+                                  Dictionary<int, decimal> store,
+                                  out int newId)
+    {
+        newId = 0;
+        if (!int.TryParse(idText, System.Globalization.NumberStyles.Integer,
+                          System.Globalization.CultureInfo.InvariantCulture,
+                          out int id)) return false;            // 失败：newId 保持 0
+        if (store.ContainsKey(id)) return false;               // 重复键：预期内失败
+        if (!decimal.TryParse(amountText, System.Globalization.NumberStyles.Number,
+                              System.Globalization.CultureInfo.InvariantCulture,
+                              out decimal amount)) return false;
+        if (amount <= 0m) return false;                        // 业务边界：金额必须为正
+
+        store[id] = amount;                                  // 所有校验通过后才写入
+        newId = id;
+        return true;
+    }
+
+    // 卫语句链：每层只处理一种失败，主流程保持一层缩进
+    public static string Describe(string? idText, string? amountText,
+                                  Dictionary<int, decimal> store)
+    {
+        if (string.IsNullOrWhiteSpace(idText)) return "缺少编号";
+        if (string.IsNullOrWhiteSpace(amountText)) return "缺少金额";
+        if (!int.TryParse(idText, out int id)) return "编号格式不合法";
+        if (!store.TryGetValue(id, out decimal existing)) return "编号不存在";
+        if (!decimal.TryParse(amountText,
+                System.Globalization.NumberStyles.Number,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out decimal incoming)) return "金额格式不合法";
+        if (incoming <= 0m) return "金额必须为正";
+        return $"编号 {id} 原 {existing:N2} 新 {incoming:N2}";
+    }
+}
+
+var store = new Dictionary<int, decimal> { [1] = 1234.50m };
+Console.WriteLine(ImportGuards.TryAddLine("2", "50.00", store, out int id)); // True
+Console.WriteLine(ImportGuards.TryAddLine("2", "60.00", store, out int dup)); // False
+Console.WriteLine(store.Count);                       // 2：false 时状态未变（原子性）
+Console.WriteLine(ImportGuards.Describe(null, "10", store));      // 缺少编号
+Console.WriteLine(ImportGuards.Describe("x", "10", store));       // 编号格式不合法
+Console.WriteLine(ImportGuards.Describe("1", "abc", store));      // 金额格式不合法
+Console.WriteLine(ImportGuards.Describe("1", "0", store));        // 金额必须为正
+Console.WriteLine(ImportGuards.Describe("1", "2000", store));    // 编号 1 原 1234.50 新 2000.00
+```
+
+边界与失败结果清单：`null` / 空白输入 → 对应文案，不进解析；格式不合法 → `false` + `default(T)`（`0` / `0m` / `null`）；键不存在 → `false` + 文案「编号不存在」；重复键 → `false`，且**不覆盖**也不插入；金额 ≤ 0 → `false`；区域设置差异 → 用 `InvariantCulture` 固定结果；`Try` 返回 `false` 后 `out` 值无业务含义，调用方绝不能再读它做判断；自己实现的 `TryXxx` 若某条路径漏赋值 `out` → 编译错误 CS0177，属于编译期保证；只有「意外」才抛异常，且一旦抛出就说明调用方的假设被破坏，应在最外层统一记录而不是逐层吞掉。这套结果与 Day 1 的 `TryParse`、Day 4 的 `TryGetValue`、Day 12 的状态码、Day 15 的 `DeleteOutcome` 是同一套「失败结果的明确值」标准在 API 设计层的收口。

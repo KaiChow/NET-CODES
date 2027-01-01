@@ -299,3 +299,68 @@ app.MapControllers();
 
 app.Run();
 ```
+
+## 10. 最后. 综合：从原理反推写法 / 边界与失败结果
+
+把前 9 节的机制反推成分层写法：DI 容器负责**创建对象并注入依赖** → Controller 只声明构造函数参数，不 `new` Service；三种生命周期里 `Singleton` 全应用一份、`Scoped` 每请求一份、`Transient` 每次解析一份 → DbContext 必须 `Scoped`，把 Scoped 注入 Singleton 会造成 **captive dependency**（作用域被意外延长、数据串请求），开发环境下容器会直接校验并报错；**配置提供程序有优先级**（命令行 > 环境变量 > 用户机密 > `appsettings.{Environment}.json` > `appsettings.json`）→ 连接串、开关走 `IConfiguration` / `IOptions<T>`，不硬编码；中间件是**请求委托链**，注册顺序即执行顺序 → `UseExceptionHandler` 靠前、`UseRouting` 在 `UseAuthorization` 前、`MapControllers` 收尾，任何短路（如健康检查、静态文件）之后的中间件都收不到请求。
+
+Swagger 与内置 OpenAPI 的差别也来自原理：`MapOpenApi()` 只暴露 OpenAPI 文档端点，UI 与交互调试由 Swagger 提供，所以生产环境通常只在 Development 开放；`AddSwaggerGen` 与 `AddOpenApi` 是两条不同注册路径，别混着配。对标前端的模块化与依赖注入（如 Vue 的 provide/inject），C# 的 DI 是**容器在运行时按生命周期解析**，注册错误在启动时就暴露，比前端运行时 undefined 更早失败。
+
+```csharp
+// 从原理反推的一屏速查：注册 → 解析 → 管道顺序 → 明确失败结果
+var builder = WebApplication.CreateBuilder(args);
+
+// 生命周期：Scoped 的 DbContext/Service，Singleton 的无状态缓存
+builder.Services.AddSingleton<IMemoryWorkItemStore, MemoryWorkItemStore>();
+builder.Services.AddScoped<IWorkItemService, WorkItemService>();
+builder.Services.AddControllers();
+builder.Services.AddOpenApi();
+builder.Services.AddHealthChecks();
+
+var app = builder.Build();
+
+// 异常处理器靠前，才能包住后面所有中间件的异常
+app.UseExceptionHandler(errorApp =>
+{
+    errorApp.Run(async ctx =>
+    {
+        ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        await ctx.Response.WriteAsJsonAsync(new ProblemDetails
+        {
+            Title = "服务内部错误", Status = 500
+        });
+    });
+});
+
+if (app.Environment.IsDevelopment()) app.MapOpenApi();   // 仅开发环境暴露文档
+app.UseHttpsRedirection();
+app.UseRouting();
+app.UseAuthorization();
+app.MapHealthChecks("/health");                          // 短路：命中后不再进 Controller
+app.MapControllers();
+app.Run();
+
+// Service 层：业务规则在这里，Controller 只做「结果 → 状态码」映射
+public interface IWorkItemService
+{
+    Task<WorkItemResponse?> GetByIdAsync(int id, CancellationToken ct);
+}
+
+public sealed class WorkItemService : IWorkItemService
+{
+    private readonly IMemoryWorkItemStore _store;        // 构造函数注入，容器解析
+    public WorkItemService(IMemoryWorkItemStore store) => _store = store;
+
+    public async Task<WorkItemResponse?> GetByIdAsync(int id, CancellationToken ct)
+    {
+        await Task.CompletedTask;
+        // 找不到返回 null，由 Controller 映射成 404，不在 Service 里写状态码
+        return _store.TryGet(id, out var e) ? Map(e!) : null;
+    }
+
+    private static WorkItemResponse Map(WorkItemEntity x) => new()
+    { Id = x.Id, Title = x.Title, EstimateHours = x.EstimateHours };
+}
+```
+
+边界与失败结果清单：服务未注册 → 启动时 `InvalidOperationException`（早失败，不是运行时 500）；Singleton 吃 Scoped → 开发环境作用域校验失败；配置键缺失 → `IOptions<T>` 取到默认值或启动时校验报错，业务上给明确兜底；中间件短路 → 后续中间件不执行，别把日志/鉴权放在短路之后；异常未处理 → `UseExceptionHandler` 统一成 500 + `ProblemDetails`，不泄漏堆栈；取消请求 → `CancellationToken` 沿 Service 传到数据层。每条分支都有确定结果，且**分层边界清晰**：Controller 管状态码、Service 管业务规则、容器管对象生命周期、中间件管横切逻辑 —— 这正是 Day 14/15 把 EF Core 塞进 Scoped Service 后仍然成立的骨架。

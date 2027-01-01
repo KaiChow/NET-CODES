@@ -351,3 +351,73 @@ public static class StoreDemo
     }
 }
 ```
+
+## 12. 虚分派、接口映射与装箱代价原理
+
+接口变量的一次方法调用，CLR 做的事比直接调用多两步。每个类型有一张方法表（MethodTable），其中为它实现的每个接口保存一张**接口映射表**，把接口的方法槽位映射到本类型的实际方法入口；`callvirt` 先经这张表定位目标，再做一次间接跳转。JIT 对「变量静态类型就是密封类」的情形能做去虚拟化（devirtualization）甚至内联，但 `ITaskStore store` 这种静态类型是接口的调用无法内联，这是接口抽象的主要运行时代价：一次间接跳转加一次无法内联的机会成本，通常在纳秒级，远小于一次 I/O，所以「为了性能不用接口」在业务代码里几乎总是错误判断。
+
+真正值得警惕的是**装箱**：值类型（struct）实现接口后赋给接口变量，CLR 必须在堆上分配一个对象、把值复制进去、再把接口变量指向它。此后通过接口调用改的是**装箱副本**，原值毫无变化；高频路径里这还会产生大量短命堆对象与 GC 压力。泛型约束是解法：`static void Run<T>(T store) where T : ITaskStore` 里 `T` 在运行时是具体值类型，JIT 用 `constrained.` 前缀直接在该值上调用，避免装箱，同时保留编译期的接口契约。`as` / 显式转换到接口失败时返回 `null`（不抛异常），`is` 则是纯类型测试；这些结果都要显式处理，别让它变成后面的 `NullReferenceException`。对标 TS，接口编译后完全消失，只有结构化类型检查、没有虚分派表，也没有装箱概念 —— 这是 C# 里「接口 + struct」组合特有的坑。
+
+```csharp
+// 装箱可见：值类型实现接口后赋给接口变量
+struct Counter : ICounter
+{
+    public int Value;
+    public void Increment() => Value++;
+}
+interface ICounter { void Increment(); }
+
+var original = new Counter { Value = 0 };
+ICounter boxed = original;        // 装箱：堆上产生副本
+boxed.Increment();
+Console.WriteLine(original.Value);  // 0，改的是装箱副本
+Console.WriteLine(((Counter)boxed).Value); // 1，拆箱后才能看到副本的值
+
+// 泛型约束：constrained callvirt，不装箱
+static void Bump<T>(T counter) where T : ICounter
+{
+    counter.Increment();
+    Console.WriteLine(counter.ToString());
+}
+Bump(new Counter { Value = 10 });
+
+// 转换失败给明确结果，不用异常
+ITaskStore? maybe = new InMemoryTaskStore() as ITaskStore;
+Console.WriteLine(maybe is null ? "未实现该接口" : "可安全调用");
+
+// 显式实现：只能通过接口变量访问
+ITaskStore viaInterface = new ListTaskStore();
+Console.WriteLine(viaInterface.Count);
+```
+
+## 13. 最后. 综合：从原理反推写法 / 边界与失败结果
+
+把前 12 节的机制反推成选型规则：接口是**编译期契约 + 运行时真实类型** → 变量声明成接口、构造函数注入实现，业务层不 `new` 具体类；虚分派只多一次间接跳转 → 抽象处放心用接口，性能瓶颈应去查 I/O 而不是去掉接口；装箱会复制值并产生 GC → struct 实现接口时用泛型约束或改成 class；显式实现只经接口可见 → 用于「不希望被具体类型误用」的辅助方法；`as` 失败返回 `null` → 判空后给明确结果，别直接调用。
+
+边界与失败结果清单：存储里没有该 Id → `TryGet` 返回 `false` + `null`、描述给「任务不存在」；删除不存在的 Id → `false` + 「不存在，无需删除」；注入 `null` 实现 → 构造时判定并给明确错误文案；`as` 转换失败 → `null` 支；同一对象多接口变量 → 指向同一实例，改动互相可见；值类型装箱副本 → 接口调用不影响原值。所有分支都返回可预期的值而不是靠异常传播，这与 Day 2 的异常处理、Day 12 的状态码、Day 15 的数据库失败分支是同一套判断标准在不同层的体现。
+
+```csharp
+// 从原理反推的最终形态：接口声明 + 明确失败结果 + 可替换实现
+ITaskStore store = new InMemoryTaskStore();
+var service = new TaskService(store, store);
+
+bool added = service.TryAdd(new TaskItem { Id = 1, Title = "写讲义" });
+Console.WriteLine(added ? "已新增" : "已存在，跳过");       // 重复键：明确结果
+
+string desc = service.Describe(99);
+Console.WriteLine(desc);                                  // 任务不存在
+
+bool removed = store.Remove(99);
+Console.WriteLine(removed ? "已删除" : "不存在，无需删除");
+
+// 换实现：业务层一行不改（抽象的收益在此兑现）
+ITaskStore swapped = new ListTaskStore();
+var service2 = new TaskService(swapped, swapped);
+service2.TryAdd(new TaskItem { Id = 1, Title = "换存储后照常工作" });
+Console.WriteLine(service2.Describe(1));
+
+// 边界：注入空实现要当场给出确定结果，而不是等到 NullReferenceException
+static string SafeDescribe(ITaskStore? candidate, int id)
+    => candidate is null ? "存储未初始化" : $"共 {candidate.Count} 项";
+Console.WriteLine(SafeDescribe(null, 1));
+```
